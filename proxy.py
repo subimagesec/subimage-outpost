@@ -70,7 +70,10 @@ GIT_SERVICES = frozenset(["git-upload-pack", "git-receive-pack"])
 
 TARGET = os.environ.get("PROXY_TARGET")  # e.g. "https://snipeit.internal.local"
 TARGET_HOST = os.environ.get("PROXY_HOST")  # optional: override Host header
-VERIFY_TLS = os.environ.get("VERIFY_TLS", "false").lower() == "true"
+_verify_tls_setting = os.environ.get("VERIFY_TLS", "true").strip().lower()
+if _verify_tls_setting not in ("true", "false"):
+    raise RuntimeError("VERIFY_TLS must be true or false")
+VERIFY_TLS = _verify_tls_setting == "true"
 
 # Same derivation start.sh uses for the tailnet hostname, recomputed here (it is
 # only a shell local there) so upstream failures can name the outpost the
@@ -101,6 +104,13 @@ if VERIFY_TLS and CA_BUNDLE_PATH is not None:
     print(f"Loaded CA bundle for TLS verification: {CA_BUNDLE_PATH}")
 else:
     VERIFY = VERIFY_TLS
+if not VERIFY_TLS:
+    # Requests carry the caller's credentials to PROXY_TARGET, so say plainly
+    # that nothing checks who answers.
+    print(
+        "WARNING: VERIFY_TLS=false: the outpost does not check PROXY_TARGET's "
+        "TLS certificate. Set CA_BUNDLE to the CA that issued it instead."
+    )
 
 if not TARGET:
     raise RuntimeError("PROXY_TARGET must be set, e.g. https://myservice.local")
@@ -413,11 +423,30 @@ def describe_failure(exc: Exception) -> str:
     return detail
 
 
+def certificate_unverified(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def upstream_failure_response(exc: httpx.TransportError | httpx.InvalidURL) -> Response:
     # Never getting an answer from upstream (timed out, refused, or the name
     # would not resolve) is a gateway timeout; any other transport-level
-    # failure is a bad gateway.
-    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+    # failure is a bad gateway. httpx raises a certificate that fails
+    # verification as a ConnectError, but the target did answer, and the fix
+    # is a CA rather than the network.
+    if certificate_unverified(exc):
+        status_code = 502
+        message = (
+            "Outpost could not verify its proxy target's TLS certificate. "
+            "Set CA_BUNDLE to the CA that issued it"
+        )
+    elif isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
         status_code = 504
         message = (
             "Outpost could not reach its proxy target "
