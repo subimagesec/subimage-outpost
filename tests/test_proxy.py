@@ -1192,19 +1192,21 @@ def test_verify_tls_rejects_other_values(monkeypatch, value):
         load_proxy(monkeypatch, env={"VERIFY_TLS": value})
 
 
-def test_service_account_ca_adds_to_the_public_cas(monkeypatch, tmp_path):
+@pytest.mark.parametrize("signer", ["public", "service_account"])
+def test_service_account_ca_adds_to_the_public_cas(monkeypatch, tmp_path, signer):
     # Arrange
-    public_ca = trustme.CA()
+    cas = {"public": trustme.CA(), "service_account": trustme.CA()}
     public_cas = tmp_path / "public.pem"
-    public_ca.cert_pem.write_to_path(str(public_cas))
+    cas["public"].cert_pem.write_to_path(str(public_cas))
     k8s_ca = tmp_path / "k8s.pem"
-    trustme.CA().cert_pem.write_to_path(str(k8s_ca))
+    cas["service_account"].cert_pem.write_to_path(str(k8s_ca))
     proxy = load_proxy(monkeypatch)
     verify = proxy.tls_verification(True, None, k8s_ca, str(public_cas))
 
     # Act
-    with serve_tls_upstream(public_ca) as target:
-        response = httpx.get(f"{target}/hello", verify=verify)
+    with serve_tls_upstream(cas[signer]) as target:
+        with httpx.Client(verify=verify, trust_env=False) as client:
+            response = client.get(f"{target}/hello")
 
     # Assert
     assert response.status_code == 200
