@@ -1122,6 +1122,7 @@ def serve_tls_upstream(ca: trustme.CA) -> Iterator[str]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Hello)
     server.daemon_threads = True
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     ca.issue_cert("localhost").configure_cert(context)
     server.socket = context.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1146,7 +1147,8 @@ def test_target_certificate_is_verified_by_default(monkeypatch):
     assert response.status_code == 502
     assert response.json()["error"] == (
         "Outpost could not verify its proxy target's TLS certificate. "
-        "Set CA_BUNDLE to the CA that issued it"
+        "If its issuer is untrusted, set CA_BUNDLE to that CA. If it is "
+        "expired or doesn't name the target's host, fix the certificate"
     )
 
 
@@ -1188,3 +1190,21 @@ def test_verify_tls_false_skips_the_check(monkeypatch):
 def test_verify_tls_rejects_other_values(monkeypatch, value):
     with pytest.raises(RuntimeError, match="VERIFY_TLS must be true or false"):
         load_proxy(monkeypatch, env={"VERIFY_TLS": value})
+
+
+def test_service_account_ca_adds_to_the_public_cas(monkeypatch, tmp_path):
+    # Arrange
+    public_ca = trustme.CA()
+    public_cas = tmp_path / "public.pem"
+    public_ca.cert_pem.write_to_path(str(public_cas))
+    k8s_ca = tmp_path / "k8s.pem"
+    trustme.CA().cert_pem.write_to_path(str(k8s_ca))
+    proxy = load_proxy(monkeypatch)
+    verify = proxy.tls_verification(True, None, k8s_ca, str(public_cas))
+
+    # Act
+    with serve_tls_upstream(public_ca) as target:
+        response = httpx.get(f"{target}/hello", verify=verify)
+
+    # Assert
+    assert response.status_code == 200

@@ -78,7 +78,7 @@ Use it where the platform has no publicly reachable OIDC issuer.
 | `NAME`                | Name for this outpost (required if using multiple outposts within a tenant)    | `subimage`  |
 | `PROXY_HOST`          | Overrides the Host header sent to target                    | _None_      |
 | `VERIFY_TLS`          | Whether to verify the TLS certificate of `PROXY_TARGET`: `true` or `false`. Any other value stops the outpost at startup. See [Verify the target's certificate](#verify-the-targets-certificate). | `true`      |
-| `CA_BUNDLE`           | Path in the container to a PEM file of the CA certificates that verify `PROXY_TARGET`. If unset, the outpost uses the Kubernetes service account CA at `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` when that file exists, and the public CAs otherwise. Ignored when `VERIFY_TLS=false`. | _None_ |
+| `CA_BUNDLE`           | Path in the container to a PEM file of the CA certificates that verify `PROXY_TARGET`. If unset, the outpost uses the public CAs, plus the Kubernetes service account CA at `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` when that file exists. Ignored when `VERIFY_TLS=false`. | _None_ |
 | `BEARER_TOKEN`        | Bearer token for authentication (added to Authorization header) | _None_  |
 | `BEARER_TOKEN_PATH`   | Path to file containing bearer token                        | _None_      |
 | `PROXY_CONNECT_TIMEOUT` | Seconds to wait for a TCP/TLS connection to `PROXY_TARGET`. Raise it when cluster DNS is slow (a degraded CoreDNS with `ndots:5` search-domain fanout can take a while to resolve `kubernetes.default.svc`). | `15` |
@@ -106,17 +106,16 @@ If either variable is set, the proxy automatically adds an `Authorization: Beare
 
 From version 1.3.0, the outpost verifies the TLS certificate and hostname of an `https://` `PROXY_TARGET` by default. Requests that pass through the outpost carry the caller's credentials, so the outpost sends them only to a target that proves who it is.
 
-The outpost checks the certificate against the first of these that applies, and only that one:
+The outpost checks the certificate against:
 
-1. The CA certificates in `CA_BUNDLE`.
-2. The Kubernetes service account CA, when the outpost runs in a pod. This CA verifies `https://kubernetes.default.svc`.
-3. The public CAs.
+- The CA certificates in `CA_BUNDLE`, and nothing else, when you set it.
+- Otherwise, the public CAs, plus the Kubernetes service account CA when the outpost runs in a pod. That CA verifies `https://kubernetes.default.svc`.
 
 If the target's certificate comes from a private CA, or is self-signed, mount that CA's certificates into the container and set `CA_BUNDLE` to their path. The certificate must name the host in `PROXY_TARGET`.
 
-If the outpost can't verify the certificate, it answers 502 with the error `Outpost could not verify its proxy target's TLS certificate. Set CA_BUNDLE to the CA that issued it`, and `detail` names the reason, such as `certificate verify failed: self-signed certificate`.
+If the outpost can't verify the certificate, it answers 502 with the error `Outpost could not verify its proxy target's TLS certificate`, and `detail` names the reason, such as `certificate verify failed: self-signed certificate`. For an untrusted issuer, set `CA_BUNDLE` to that CA. For a certificate that expired or doesn't name the target's host, fix the certificate.
 
-`VERIFY_TLS=false` turns the check off, and the outpost logs a warning at startup. Use it only for a target you can't get a CA for, because anyone between the outpost and the target can then read the credentials.
+`VERIFY_TLS=false` turns the check off and ignores `CA_BUNDLE`, and the outpost logs a warning at startup. Use it only for a target you can't get a CA for, because anyone between the outpost and the target can then read the credentials.
 
 Before version 1.3.0, the default was `false`. An outpost that relied on that default for a target with a private CA fails after an upgrade until you set `CA_BUNDLE`.
 

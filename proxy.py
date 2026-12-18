@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.parse import urlunsplit
 
+import certifi
 import httpx
 from fastapi import FastAPI
 from fastapi import HTTPException
@@ -84,32 +85,45 @@ OUTPOST_NAME = os.environ.get("NAME", "subimage")
 TENANT_ID = os.environ.get("TENANT_ID")
 OUTPOST_HOSTNAME = f"{TENANT_ID}-{OUTPOST_NAME}-outpost" if TENANT_ID else "proxy"
 
-# Default to the in-cluster Kubernetes serviceaccount CA bundle if present;
-# users can override with CA_BUNDLE for non-kube self-signed targets.
-DEFAULT_K8S_CA_BUNDLE = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-ca_bundle_env = os.environ.get("CA_BUNDLE")
-if ca_bundle_env:
-    CA_BUNDLE_PATH: Path | None = Path(ca_bundle_env)
-elif Path(DEFAULT_K8S_CA_BUNDLE).is_file():
-    CA_BUNDLE_PATH = Path(DEFAULT_K8S_CA_BUNDLE)
-else:
-    CA_BUNDLE_PATH = None
+DEFAULT_K8S_CA_BUNDLE = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
 
-if VERIFY_TLS and CA_BUNDLE_PATH is not None:
-    if not CA_BUNDLE_PATH.is_file():
-        raise RuntimeError(f"CA_BUNDLE path does not exist: {CA_BUNDLE_PATH}")
-    VERIFY: bool | ssl.SSLContext = ssl.create_default_context(
-        cafile=str(CA_BUNDLE_PATH)
-    )
-    print(f"Loaded CA bundle for TLS verification: {CA_BUNDLE_PATH}")
-else:
-    VERIFY = VERIFY_TLS
+
+def tls_verification(
+    verify_tls: bool, ca_bundle: Path | None, k8s_ca: Path, public_cas: str
+) -> bool | ssl.SSLContext:
+    """What httpx verifies PROXY_TARGET against.
+
+    An explicit CA_BUNDLE is the whole trust store, as the operator chose it.
+    The service account CA, found rather than chosen, is added to the public
+    CAs: a pod's outpost may proxy a target with a public certificate, and
+    verification on by default must not break it.
+    """
+    if not verify_tls:
+        return False
+    if ca_bundle is not None:
+        if not ca_bundle.is_file():
+            raise RuntimeError(f"CA_BUNDLE path does not exist: {ca_bundle}")
+        return ssl.create_default_context(cafile=str(ca_bundle))
+    if k8s_ca.is_file():
+        context = ssl.create_default_context(cafile=public_cas)
+        context.load_verify_locations(cafile=str(k8s_ca))
+        return context
+    return True
+
+
+_ca_bundle_env = os.environ.get("CA_BUNDLE")
+VERIFY = tls_verification(
+    VERIFY_TLS,
+    Path(_ca_bundle_env) if _ca_bundle_env else None,
+    DEFAULT_K8S_CA_BUNDLE,
+    certifi.where(),
+)
 if not VERIFY_TLS:
     # Requests carry the caller's credentials to PROXY_TARGET, so say plainly
     # that nothing checks who answers.
     print(
         "WARNING: VERIFY_TLS=false: the outpost does not check PROXY_TARGET's "
-        "TLS certificate. Set CA_BUNDLE to the CA that issued it instead."
+        "TLS certificate, and ignores CA_BUNDLE."
     )
 
 if not TARGET:
@@ -444,7 +458,8 @@ def upstream_failure_response(exc: httpx.TransportError | httpx.InvalidURL) -> R
         status_code = 502
         message = (
             "Outpost could not verify its proxy target's TLS certificate. "
-            "Set CA_BUNDLE to the CA that issued it"
+            "If its issuer is untrusted, set CA_BUNDLE to that CA. If it is "
+            "expired or doesn't name the target's host, fix the certificate"
         )
     elif isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
         status_code = 504
