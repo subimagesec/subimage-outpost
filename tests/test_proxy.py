@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import trustme
 import uvicorn
 from fastapi.testclient import TestClient
 
@@ -36,6 +38,7 @@ def load_proxy(
     monkeypatch.delenv("BEARER_TOKEN", raising=False)
     monkeypatch.delenv("BEARER_TOKEN_PATH", raising=False)
     monkeypatch.delenv("CA_BUNDLE", raising=False)
+    monkeypatch.delenv("VERIFY_TLS", raising=False)
     # NAME and TENANT_ID feed the outpost identity in upstream-failure bodies,
     # and NAME is generic enough to leak in from a developer's shell.
     monkeypatch.delenv("NAME", raising=False)
@@ -1101,3 +1104,109 @@ def test_client_disconnect_mid_stream_closes_the_target_connection(monkeypatch):
                 next(response.iter_raw())
 
             assert target_saw_close.wait(5)
+
+
+class _Hello(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "5")
+        self.end_headers()
+        self.wfile.write(b"hello")
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def serve_tls_upstream(ca: trustme.CA) -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Hello)
+    server.daemon_threads = True
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    ca.issue_cert("localhost").configure_cert(context)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"https://localhost:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_target_certificate_is_verified_by_default(monkeypatch):
+    # Arrange
+    with serve_tls_upstream(trustme.CA()) as target:
+        proxy = load_proxy(monkeypatch, env={"PROXY_TARGET": target})
+
+        # Act
+        with TestClient(proxy.app) as client:
+            response = client.get("/hello")
+
+    # Assert
+    assert response.status_code == 502
+    assert response.json()["error"] == (
+        "Outpost could not verify its proxy target's TLS certificate. "
+        "If its issuer is untrusted, set CA_BUNDLE to that CA. If it is "
+        "expired or doesn't name the target's host, fix the certificate"
+    )
+
+
+def test_ca_bundle_trusts_a_private_ca(monkeypatch, tmp_path):
+    # Arrange
+    ca = trustme.CA()
+    ca_bundle = tmp_path / "ca.pem"
+    ca.cert_pem.write_to_path(str(ca_bundle))
+    with serve_tls_upstream(ca) as target:
+        proxy = load_proxy(
+            monkeypatch, env={"PROXY_TARGET": target, "CA_BUNDLE": str(ca_bundle)}
+        )
+
+        # Act
+        with TestClient(proxy.app) as client:
+            response = client.get("/hello")
+
+    # Assert
+    assert response.status_code == 200
+    assert response.text == "hello"
+
+
+def test_verify_tls_false_skips_the_check(monkeypatch):
+    # Arrange
+    with serve_tls_upstream(trustme.CA()) as target:
+        proxy = load_proxy(
+            monkeypatch, env={"PROXY_TARGET": target, "VERIFY_TLS": "false"}
+        )
+
+        # Act
+        with TestClient(proxy.app) as client:
+            response = client.get("/hello")
+
+    # Assert
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize("value", ["yes", "0", ""])
+def test_verify_tls_rejects_other_values(monkeypatch, value):
+    with pytest.raises(RuntimeError, match="VERIFY_TLS must be true or false"):
+        load_proxy(monkeypatch, env={"VERIFY_TLS": value})
+
+
+@pytest.mark.parametrize("signer", ["public", "service_account"])
+def test_service_account_ca_adds_to_the_public_cas(monkeypatch, tmp_path, signer):
+    # Arrange
+    cas = {"public": trustme.CA(), "service_account": trustme.CA()}
+    public_cas = tmp_path / "public.pem"
+    cas["public"].cert_pem.write_to_path(str(public_cas))
+    k8s_ca = tmp_path / "k8s.pem"
+    cas["service_account"].cert_pem.write_to_path(str(k8s_ca))
+    proxy = load_proxy(monkeypatch)
+    verify = proxy.tls_verification(True, None, k8s_ca, str(public_cas))
+
+    # Act
+    with serve_tls_upstream(cas[signer]) as target:
+        with httpx.Client(verify=verify, trust_env=False) as client:
+            response = client.get(f"{target}/hello")
+
+    # Assert
+    assert response.status_code == 200
